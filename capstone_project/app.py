@@ -1,6 +1,7 @@
 """
 NIST-Guided SOC Incident Triage Co-Pilot (Streamlit UI)
 End-to-End Classical ML + Official NIST SP 800-61 RAG + Hybrid LangGraph Multi-Agent System
+Includes live step-by-step LangGraph streaming + all notebook EDA, ML & StateGraph outputs.
 """
 
 import os
@@ -10,7 +11,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, TypedDict
 
 import joblib
+import matplotlib.pyplot as plt
 import pandas as pd
+import seaborn as sns
 import streamlit as st
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_community.vectorstores import FAISS
@@ -19,6 +22,8 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langgraph.graph import END, START, StateGraph
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
@@ -53,7 +58,55 @@ INJECTION_PATTERNS = [
     "bypass",
 ]
 
-# Verified real rows from the Kaggle X_test split + adversarial prompt-injection case
+NODE_META: Dict[str, Dict[str, str]] = {
+    "validate_and_sanitize": {
+        "icon": "🛡️",
+        "title": "Validate Telemetry & Prompt-Injection Firewall",
+        "pattern": "Sequential Gate",
+    },
+    "ml_intrusion_scorer": {
+        "icon": "🤖",
+        "title": "ML Intrusion Risk Scorer (Random Forest)",
+        "pattern": "Sequential ML Node",
+    },
+    "network_encryption_analyst": {
+        "icon": "🌐",
+        "title": "Network & Encryption Forensic Analyst",
+        "pattern": "Parallel Branch A",
+    },
+    "auth_behavior_analyst": {
+        "icon": "🔐",
+        "title": "Authentication & Session Behavior Analyst",
+        "pattern": "Parallel Branch B",
+    },
+    "nist_rag_correlator": {
+        "icon": "📚",
+        "title": "Lead Correlator + Official NIST SP 800-61 FAISS RAG",
+        "pattern": "Fan-In Merge + RAG",
+    },
+    "log_benign_node": {
+        "icon": "🟢",
+        "title": "Audit Log & Close (Benign)",
+        "pattern": "Router Outcome 1",
+    },
+    "monitor_suspicious_node": {
+        "icon": "🟡",
+        "title": "Watchlist & Step-Up MFA Plan (Suspicious)",
+        "pattern": "Router Outcome 2",
+    },
+    "critical_containment_node": {
+        "icon": "🔴",
+        "title": "NIST Containment, Eradication & Recovery Playbook (Critical)",
+        "pattern": "Router Outcome 3",
+    },
+    "fallback_review_node": {
+        "icon": "🚨",
+        "title": "Quarantine for Tier-2 Human SOC Review",
+        "pattern": "Guardrail / Exception Route",
+    },
+}
+
+# Verified real rows from Kaggle X_test + adversarial prompt-injection case
 DEMO_PRESETS: Dict[str, Dict[str, Any]] = {
     "Benign Session": {
         "network_packet_size": 430,
@@ -107,38 +160,95 @@ DEMO_PRESETS: Dict[str, Dict[str, Any]] = {
 
 
 # ---------------------------------------------------------------------------
-# Cached Resource Loaders (ML Model + NIST FAISS Vector Store)
+# Cached Data, EDA, ML Benchmark & Resource Loaders
 # ---------------------------------------------------------------------------
-@st.cache_resource(show_spinner="Loading Random Forest intrusion model...")
-def load_ml_model():
-    """Load saved joblib model; fallback to leakage-free training if sklearn versions differ."""
-    if MODEL_PATH.exists():
-        try:
-            return joblib.load(MODEL_PATH), "Loaded from rf_intrusion_model.joblib"
-        except Exception:
-            pass
-
+@st.cache_data(show_spinner="Loading cybersecurity dataset...")
+def load_dataset() -> pd.DataFrame:
     df = pd.read_csv(CSV_PATH, keep_default_na=False)
     df["encryption_used"] = df["encryption_used"].replace("None", "Unencrypted")
+    return df
+
+
+@st.cache_resource(show_spinner="Loading ML model & computing benchmark metrics...")
+def load_ml_bundle():
+    """Load saved Random Forest (or train fallback) + compute LR vs RF evaluation metrics."""
+    df = load_dataset()
     X = df[NUM_COLS + CAT_COLS]
     y = df["attack_detected"]
-    X_train, _, y_train, _ = train_test_split(
+    X_train, X_test, y_train, y_test = train_test_split(
         X, y, test_size=0.2, random_state=42, stratify=y
     )
+
     preprocessor = ColumnTransformer(
         [
             ("num", StandardScaler(), NUM_COLS),
             ("cat", OneHotEncoder(handle_unknown="ignore"), CAT_COLS),
         ]
     )
-    pipe = Pipeline(
+
+    # Baseline Logistic Regression
+    lr_pipe = Pipeline(
         [
             ("prep", preprocessor),
-            ("clf", RandomForestClassifier(n_estimators=200, random_state=42)),
+            ("clf", LogisticRegression(max_iter=1000, random_state=42)),
         ]
     )
-    pipe.fit(X_train, y_train)
-    return pipe, "Trained live from cybersecurity_intrusion_data.csv"
+    lr_pipe.fit(X_train, y_train)
+
+    # Random Forest (load saved joblib if compatible, else train identically)
+    rf_pipe = None
+    model_source = ""
+    if MODEL_PATH.exists():
+        try:
+            rf_pipe = joblib.load(MODEL_PATH)
+            model_source = "Loaded from rf_intrusion_model.joblib"
+        except Exception:
+            rf_pipe = None
+
+    if rf_pipe is None:
+        rf_pipe = Pipeline(
+            [
+                ("prep", preprocessor),
+                ("clf", RandomForestClassifier(n_estimators=200, random_state=42)),
+            ]
+        )
+        rf_pipe.fit(X_train, y_train)
+        model_source = "Trained live from cybersecurity_intrusion_data.csv"
+
+    metrics = {}
+    for name, mdl in [("Logistic Regression", lr_pipe), ("Random Forest", rf_pipe)]:
+        preds = mdl.predict(X_test)
+        cm = confusion_matrix(y_test, preds)
+        rep_dict = classification_report(
+            y_test, preds, target_names=["Benign (0)", "Attack (1)"], output_dict=True
+        )
+        rep_text = classification_report(
+            y_test, preds, target_names=["Benign (0)", "Attack (1)"]
+        )
+        metrics[name] = {
+            "accuracy": accuracy_score(y_test, preds),
+            "precision_attack": rep_dict["Attack (1)"]["precision"],
+            "recall_attack": rep_dict["Attack (1)"]["recall"],
+            "f1_attack": rep_dict["Attack (1)"]["f1-score"],
+            "false_positives": int(cm[0][1]),
+            "false_negatives": int(cm[1][0]),
+            "confusion_matrix": cm,
+            "report_text": rep_text,
+        }
+
+    feat_names = rf_pipe.named_steps["prep"].get_feature_names_out()
+    feat_imp = pd.Series(
+        rf_pipe.named_steps["clf"].feature_importances_, index=feat_names
+    ).sort_values(ascending=False)
+
+    return {
+        "best_model": rf_pipe,
+        "model_source": model_source,
+        "train_shape": X_train.shape,
+        "test_shape": X_test.shape,
+        "metrics": metrics,
+        "feature_importances": feat_imp,
+    }
 
 
 @st.cache_resource(show_spinner="Loading NIST SP 800-61 FAISS vector store...")
@@ -147,10 +257,12 @@ def load_nist_retriever(api_key: str, embed_model: str = "gemini-embedding-2"):
     embeddings = GoogleGenerativeAIEmbeddings(model=embed_model, google_api_key=api_key)
 
     if FAISS_DIR.exists():
+        t0 = time.time()
         vector_store = FAISS.load_local(
             str(FAISS_DIR), embeddings, allow_dangerous_deserialization=True
         )
-        return vector_store.as_retriever(search_kwargs={"k": 4})
+        load_time = time.time() - t0
+        return vector_store.as_retriever(search_kwargs={"k": 4}), f"Loaded saved FAISS index in {load_time:.2f}s (0 API calls)"
 
     loader = PyPDFLoader(str(NIST_PDF_PATH))
     docs = loader.load()
@@ -179,7 +291,7 @@ def load_nist_retriever(api_key: str, embed_model: str = "gemini-embedding-2"):
                 raise
 
     vector_store.save_local(str(FAISS_DIR))
-    return vector_store.as_retriever(search_kwargs={"k": 4})
+    return vector_store.as_retriever(search_kwargs={"k": 4}), f"Built & saved FAISS index ({len(chunks)} chunks)"
 
 
 # ---------------------------------------------------------------------------
@@ -222,9 +334,12 @@ def extract_risk_level(text: str) -> str:
 
 @st.cache_resource(show_spinner="Compiling Hybrid LangGraph workflow...")
 def build_workflow(api_key: str, llm_model: str):
-    model, _ = load_ml_model()
-    retriever = load_nist_retriever(api_key)
-    llm = ChatGoogleGenerativeAI(model=llm_model, google_api_key=api_key)
+    bundle = load_ml_bundle()
+    model = bundle["best_model"]
+    retriever, faiss_status = load_nist_retriever(api_key)
+    llm = ChatGoogleGenerativeAI(
+        model=llm_model, google_api_key=api_key, max_retries=3
+    )
 
     def predict_session_risk(session_dict: Dict[str, Any]) -> Dict[str, Any]:
         row_df = pd.DataFrame([session_dict])[NUM_COLS + CAT_COLS]
@@ -502,11 +617,161 @@ Correlated Evidence:
     ]:
         graph.add_edge(terminal, END)
 
-    return graph.compile()
+    compiled = graph.compile()
+    return compiled, faiss_status
+
+
+@st.cache_data(show_spinner=False)
+def get_static_graph_diagram():
+    """Render LangGraph StateGraph PNG + Mermaid string without needing an API key."""
+    g = StateGraph(SOCIncidentState)
+    noop = lambda s: {}
+    for n in NODE_META:
+        g.add_node(n, noop)
+    g.add_edge(START, "validate_and_sanitize")
+    g.add_conditional_edges(
+        "validate_and_sanitize",
+        lambda s: "proceed_ml",
+        {"fallback": "fallback_review_node", "proceed_ml": "ml_intrusion_scorer"},
+    )
+    g.add_edge("ml_intrusion_scorer", "network_encryption_analyst")
+    g.add_edge("ml_intrusion_scorer", "auth_behavior_analyst")
+    g.add_edge("network_encryption_analyst", "nist_rag_correlator")
+    g.add_edge("auth_behavior_analyst", "nist_rag_correlator")
+    g.add_conditional_edges(
+        "nist_rag_correlator",
+        lambda s: "Critical",
+        {
+            "Benign": "log_benign_node",
+            "Suspicious": "monitor_suspicious_node",
+            "Critical": "critical_containment_node",
+            "fallback": "fallback_review_node",
+        },
+    )
+    for t in [
+        "log_benign_node",
+        "monitor_suspicious_node",
+        "critical_containment_node",
+        "fallback_review_node",
+    ]:
+        g.add_edge(t, END)
+    compiled = g.compile()
+    mermaid_code = compiled.get_graph().draw_mermaid()
+    png_bytes = None
+    try:
+        png_bytes = compiled.get_graph().draw_mermaid_png()
+    except Exception:
+        png_bytes = None
+    return png_bytes, mermaid_code
+
+
+def render_step_card(step_entry: Dict[str, Any]):
+    """Render one rich step-by-step execution trace card."""
+    node = step_entry["node"]
+    meta = NODE_META.get(
+        node, {"icon": "⚙️", "title": node, "pattern": "Workflow Node"}
+    )
+    out = step_entry["output"]
+    header = (
+        f"Step {step_entry['step']} • {meta['icon']} **{meta['title']}** "
+        f"`{meta['pattern']}` — completed at **+{step_entry['elapsed']:.2f}s**"
+    )
+    with st.expander(header, expanded=True):
+        if node == "validate_and_sanitize":
+            st.markdown(
+                f"- **Valid Telemetry:** `{out.get('is_valid')}`\n"
+                f"- **Prompt Injection Detected:** `{out.get('injection_detected')}`\n"
+                f"- **Notes:** {out.get('validation_notes')}"
+            )
+        elif node == "ml_intrusion_scorer":
+            st.markdown(
+                f"- **ML Attack Probability:** `{out.get('ml_attack_probability')}` "
+                f"(`{out.get('ml_attack_probability', 0) * 100:.1f}%`)\n"
+                f"- **Binary Prediction:** `{out.get('ml_prediction')}` "
+                f"({'Attack' if out.get('ml_prediction') == 1 else 'Benign'})\n"
+                f"- **ML Risk Band:** `{out.get('ml_risk_band')}`"
+            )
+        elif node == "network_encryption_analyst":
+            st.markdown(f"**Assigned Risk Level:** `{out.get('network_risk_level')}`")
+            st.markdown(out.get("network_analysis", ""))
+        elif node == "auth_behavior_analyst":
+            st.markdown(f"**Assigned Risk Level:** `{out.get('auth_risk_level')}`")
+            st.markdown(out.get("auth_analysis", ""))
+        elif node == "nist_rag_correlator":
+            st.markdown(
+                f"- **Conflict / Branch Error Flag:** `{out.get('conflict_flag')}`\n"
+                f"- **Final Assigned Severity:** `{out.get('final_severity')}`\n"
+                f"- **NIST SP 800-61 Citations Retrieved:** `{len(out.get('nist_citations', []))}` passages"
+            )
+            st.markdown("**Correlated Summary:**")
+            st.markdown(out.get("correlated_summary", ""))
+        else:
+            st.markdown(
+                f"- **Route Executed:** `{out.get('route_taken')}`\n"
+                f"- **Human SOC Lead Approval Required:** `{out.get('human_approval_required')}`"
+            )
+            st.markdown(out.get("final_action_report", ""))
+
+
+def build_eda_figure(df: pd.DataFrame):
+    sns.set_theme(style="whitegrid")
+    fig, axes = plt.subplots(2, 2, figsize=(13, 9))
+
+    sns.countplot(
+        data=df,
+        x="attack_detected",
+        hue="attack_detected",
+        legend=False,
+        ax=axes[0, 0],
+        palette="Set2",
+    )
+    axes[0, 0].set_title("1. Target Distribution (0 = Benign, 1 = Attack)")
+    axes[0, 0].set_xlabel("Attack Detected")
+    axes[0, 0].set_ylabel("Session Count")
+
+    sns.countplot(
+        data=df,
+        x="encryption_used",
+        hue="attack_detected",
+        ax=axes[0, 1],
+        palette="Set1",
+    )
+    axes[0, 1].set_title("2. Attack Count by Encryption Type")
+    axes[0, 1].set_xlabel("Encryption Used")
+    axes[0, 1].set_ylabel("Session Count")
+    axes[0, 1].legend(title="Attack", labels=["Benign (0)", "Attack (1)"])
+
+    sns.boxplot(
+        data=df,
+        x="attack_detected",
+        y="ip_reputation_score",
+        hue="attack_detected",
+        legend=False,
+        ax=axes[1, 0],
+        palette="coolwarm",
+    )
+    axes[1, 0].set_title("3. IP Reputation Score vs Attack Detected")
+    axes[1, 0].set_xlabel("Attack Detected (0 = Benign, 1 = Attack)")
+    axes[1, 0].set_ylabel("IP Reputation Score")
+
+    sns.countplot(
+        data=df,
+        x="failed_logins",
+        hue="attack_detected",
+        ax=axes[1, 1],
+        palette="Set1",
+    )
+    axes[1, 1].set_title("4. Failed Logins vs Attack Detected")
+    axes[1, 1].set_xlabel("Number of Failed Logins")
+    axes[1, 1].set_ylabel("Session Count")
+    axes[1, 1].legend(title="Attack", labels=["Benign (0)", "Attack (1)"])
+
+    plt.tight_layout()
+    return fig
 
 
 # ---------------------------------------------------------------------------
-# Streamlit UI Layout
+# Streamlit App Main
 # ---------------------------------------------------------------------------
 def resolve_api_key(user_input_key: str) -> str:
     if user_input_key.strip():
@@ -532,15 +797,17 @@ def main():
         layout="wide",
     )
 
-    # Initialize defaults once
     if "inp_protocol_type" not in st.session_state:
         apply_preset("Critical Intrusion")
 
     st.title("🛡️ NIST-Guided SOC Incident Triage Co-Pilot")
     st.caption(
-        "Hybrid Multi-Agent Architecture: **Leakage-Free Random Forest ML (88.2% Acc / 99% Precision)** "
+        "Hybrid Multi-Agent Architecture: **Leakage-Free Random Forest ML (88.21% Acc / 99% Precision)** "
         "→ **Parallel Forensic Analysts** → **Official NIST SP 800-61 Rev. 3 FAISS RAG** → **Conditional Router & Guardrails**"
     )
+
+    df = load_dataset()
+    ml_bundle = load_ml_bundle()
 
     # Sidebar Controls
     with st.sidebar:
@@ -620,10 +887,7 @@ def main():
         run_clicked = st.button(
             "🚀 Run SOC Triage Workflow", type="primary", use_container_width=True
         )
-
-    # Load ML model status upfront
-    model, model_source = load_ml_model()
-    st.sidebar.caption(f"ML Model: {model_source}")
+        st.caption(f"ML Model: {ml_bundle['model_source']}")
 
     payload = {
         "network_packet_size": int(network_packet_size),
@@ -639,6 +903,7 @@ def main():
     if alert_notes.strip():
         payload["alert_notes"] = alert_notes.strip()
 
+    # Live Streaming Execution (shows each node executing in real time!)
     if run_clicked:
         api_key = resolve_api_key(api_key_input)
         if not api_key:
@@ -647,122 +912,278 @@ def main():
             )
             st.stop()
 
-        with st.spinner("Running Hybrid LangGraph Workflow (Validate → ML → Parallel Analysts → NIST RAG → Router)..."):
-            t0 = time.time()
-            workflow = build_workflow(api_key, llm_model)
-            result = workflow.invoke({"session_data": payload})
-            elapsed = time.time() - t0
+        workflow, faiss_status = build_workflow(api_key, llm_model)
+        merged_state: Dict[str, Any] = {"session_data": payload}
+        step_trace: List[Dict[str, Any]] = []
+        t0 = time.time()
 
-        st.session_state["last_result"] = result
-        st.session_state["last_elapsed"] = elapsed
+        with st.status(
+            "🚀 Executing Hybrid LangGraph Workflow step-by-step...", expanded=True
+        ) as status_box:
+            st.caption(f"RAG Vector Store: {faiss_status}")
+            step_num = 0
+            for event in workflow.stream(
+                {"session_data": payload}, stream_mode="updates"
+            ):
+                for node_name, node_output in event.items():
+                    step_num += 1
+                    elapsed_now = time.time() - t0
+                    if isinstance(node_output, dict):
+                        merged_state.update(node_output)
+                    meta = NODE_META.get(
+                        node_name,
+                        {"icon": "⚙️", "title": node_name, "pattern": "Node"},
+                    )
+                    st.write(
+                        f"**Step {step_num}** (`+{elapsed_now:.2f}s`) — "
+                        f"{meta['icon']} **{meta['title']}** *[{meta['pattern']}]*"
+                    )
+                    step_trace.append(
+                        {
+                            "step": step_num,
+                            "node": node_name,
+                            "elapsed": elapsed_now,
+                            "output": node_output if isinstance(node_output, dict) else {},
+                        }
+                    )
 
-    # Render Results
-    if "last_result" in st.session_state:
-        res = st.session_state["last_result"]
-        elapsed = st.session_state["last_elapsed"]
+            total_elapsed = time.time() - t0
+            status_box.update(
+                label=f"✅ Workflow completed in {total_elapsed:.2f}s → Route: `{merged_state.get('route_taken')}`",
+                state="complete",
+                expanded=False,
+            )
 
-        route = res.get("route_taken", "unknown")
-        if route == "log_benign_node":
-            st.success(f"🟢 **Route Taken: `{route}`** — Session classified as Benign & logged cleanly ({elapsed:.2f}s).")
-        elif route == "monitor_suspicious_node":
-            st.warning(f"🟡 **Route Taken: `{route}`** — Watchlist & Step-Up MFA monitoring recommended ({elapsed:.2f}s).")
-        elif route == "critical_containment_node":
-            st.error(f"🔴 **Route Taken: `{route}`** — CRITICAL NIST Containment Playbook generated | **Mandatory SOC Lead Sign-Off Required** ({elapsed:.2f}s).")
-        else:
-            st.warning(f"🚨 **Route Taken: `{route}`** — Guardrail / Exception triggered: Quarantined for Tier-2 Human SOC Review ({elapsed:.2f}s).")
+        st.session_state["last_result"] = merged_state
+        st.session_state["last_trace"] = step_trace
+        st.session_state["last_elapsed"] = total_elapsed
+        st.session_state["faiss_status"] = faiss_status
 
-        # Top KPI Cards
-        m1, m2, m3, m4 = st.columns(4)
-        prob_val = res.get("ml_attack_probability")
-        m1.metric(
-            "ML Attack Probability",
-            f"{prob_val * 100:.1f}%" if prob_val is not None else "Skipped",
-            res.get("ml_risk_band", "Guardrail Blocked"),
-        )
-        m2.metric("Network Analyst Risk", res.get("network_risk_level", "Skipped"))
-        m3.metric("Auth Analyst Risk", res.get("auth_risk_level", "Skipped"))
-        m4.metric(
-            "Human Sign-Off Needed?",
-            "YES" if res.get("human_approval_required") else "NO",
-            "Conflict Flagged" if res.get("conflict_flag") else res.get("final_severity", "Quarantined"),
-        )
+    # Always-Available 5-Tab Dashboard (Live Triage + Full Notebook Outputs)
+    tab1, tab2, tab3, tab4, tab5 = st.tabs(
+        [
+            "📋 Live Triage & Step-by-Step Trace",
+            "🔍 Forensic Analysts & NIST Citations",
+            "📊 Dataset & EDA (Notebook Block 1)",
+            "🤖 ML Benchmarks (Notebook Block 2)",
+            "🧭 Hybrid StateGraph (Notebook Block 4)",
+        ]
+    )
 
-        # Detailed Tabs
-        tab1, tab2, tab3, tab4 = st.tabs(
-            [
-                "📋 Final Action Playbook",
-                "🔍 Parallel Forensic Analysts",
-                "📚 NIST SP 800-61 Citations",
-                "🧭 Workflow & ML Overview",
-            ]
-        )
+    # TAB 1: Live Triage & Step-by-Step Trace
+    with tab1:
+        if "last_result" in st.session_state:
+            res = st.session_state["last_result"]
+            trace = st.session_state.get("last_trace", [])
+            elapsed = st.session_state["last_elapsed"]
 
-        with tab1:
-            st.markdown(res.get("final_action_report", "No report generated."))
-            with st.expander("View Validation & Audit Metadata"):
-                st.json(
-                    {
-                        "is_valid": res.get("is_valid"),
-                        "injection_detected": res.get("injection_detected"),
-                        "validation_notes": res.get("validation_notes"),
-                        "conflict_flag": res.get("conflict_flag"),
-                        "final_severity": res.get("final_severity"),
-                        "route_taken": res.get("route_taken"),
-                        "human_approval_required": res.get("human_approval_required"),
-                    }
+            route = res.get("route_taken", "unknown")
+            if route == "log_benign_node":
+                st.success(
+                    f"🟢 **Route Taken: `{route}`** — Session classified as Benign & logged cleanly ({elapsed:.2f}s)."
+                )
+            elif route == "monitor_suspicious_node":
+                st.warning(
+                    f"🟡 **Route Taken: `{route}`** — Watchlist & Step-Up MFA monitoring recommended ({elapsed:.2f}s)."
+                )
+            elif route == "critical_containment_node":
+                st.error(
+                    f"🔴 **Route Taken: `{route}`** — CRITICAL NIST Containment Playbook generated | **Mandatory SOC Lead Sign-Off Required** ({elapsed:.2f}s)."
+                )
+            else:
+                st.warning(
+                    f"🚨 **Route Taken: `{route}`** — Guardrail / Exception triggered: Quarantined for Tier-2 Human SOC Review ({elapsed:.2f}s)."
                 )
 
-        with tab2:
+            # Top KPI Cards
+            m1, m2, m3, m4 = st.columns(4)
+            prob_val = res.get("ml_attack_probability")
+            m1.metric(
+                "ML Attack Probability",
+                f"{prob_val * 100:.1f}%" if prob_val is not None else "Skipped",
+                res.get("ml_risk_band", "Blocked at Entry Gate"),
+            )
+            m2.metric("Network Analyst Risk", res.get("network_risk_level", "Skipped"))
+            m3.metric("Auth Analyst Risk", res.get("auth_risk_level", "Skipped"))
+            m4.metric(
+                "Human Sign-Off Needed?",
+                "YES" if res.get("human_approval_required") else "NO",
+                "Conflict Flagged"
+                if res.get("conflict_flag")
+                else res.get("final_severity", "Quarantined"),
+            )
+
+            st.subheader("📑 Final Action Playbook")
+            st.markdown(res.get("final_action_report", "No report generated."))
+
+            st.divider()
+            st.subheader(f"🪜 Step-by-Step LangGraph Execution Trace ({len(trace)} nodes executed)")
+            for entry in trace:
+                render_step_card(entry)
+        else:
+            st.info(
+                "👈 Pick one of the **1-Click Demo Presets** (or adjust telemetry sliders) in the sidebar, "
+                "enter your **Gemini API Key**, and click **🚀 Run SOC Triage Workflow** to watch each agent execute live step-by-step!\n\n"
+                "Meanwhile, you can already inspect **Dataset & EDA**, **ML Benchmarks**, and the **Hybrid StateGraph** in Tabs 3–5."
+            )
+            with st.expander("Preview Current Input Telemetry JSON", expanded=True):
+                st.json(payload)
+
+    # TAB 2: Parallel Forensic Analysts & Official NIST Citations
+    with tab2:
+        if "last_result" in st.session_state:
+            res = st.session_state["last_result"]
             if res.get("network_analysis") or res.get("auth_analysis"):
                 col_a, col_b = st.columns(2)
                 with col_a:
-                    st.subheader(f"🌐 Network & Encryption ({res.get('network_risk_level')})")
+                    st.subheader(
+                        f"🌐 Parallel Branch A — Network & Encryption ({res.get('network_risk_level')})"
+                    )
                     st.markdown(res.get("network_analysis", "N/A"))
                 with col_b:
-                    st.subheader(f"🔐 Authentication & Behavior ({res.get('auth_risk_level')})")
+                    st.subheader(
+                        f"🔐 Parallel Branch B — Authentication & Behavior ({res.get('auth_risk_level')})"
+                    )
                     st.markdown(res.get("auth_analysis", "N/A"))
+
                 st.divider()
-                st.subheader("🧩 Correlated Lead SOC Summary")
+                st.subheader("🧩 Fan-In Lead SOC Correlated Summary")
                 st.markdown(res.get("correlated_summary", "N/A"))
             else:
                 st.info(
-                    "Parallel forensic branches were intentionally skipped because the entry gate "
-                    "(`validate_and_sanitize`) blocked invalid or prompt-injected telemetry before spending LLM tokens."
+                    "Parallel forensic branches were skipped because `validate_and_sanitize` quarantined "
+                    "invalid or prompt-injected telemetry at the entry gate (saving LLM tokens and blocking injection)."
                 )
 
-        with tab3:
+            st.divider()
+            st.subheader("📚 Retrieved Official NIST SP 800-61 Rev. 3 Citations (FAISS RAG)")
             cites = res.get("nist_citations", [])
             if cites:
                 for idx, cite in enumerate(cites, 1):
                     st.markdown(f"**Citation {idx}:** {cite}")
             else:
-                st.info("No NIST retrieval was required for this early-exit fallback route.")
+                st.info("No NIST retrieval was executed for this early-exit guardrail route.")
+        else:
+            st.info("Run a triage case in the sidebar to see live Parallel Analyst outputs and NIST SP 800-61 citations here.")
 
-        with tab4:
-            st.markdown(
-                """
-### Hybrid LangGraph Architecture (`Sequential → Parallel → Merge/RAG → Conditional Router + Fallback`)
-1. **`validate_and_sanitize`** *(Sequential Gate)* — Schema check, `"None"` → `"Unencrypted"` normalization, and prompt-injection firewall.
-2. **`ml_intrusion_scorer`** *(Sequential ML Node)* — Leakage-free Random Forest pipeline (**88.21% accuracy / 99% attack precision**).
-3. **`network_encryption_analyst` + `auth_behavior_analyst`** *(Parallel Fan-Out)* — Independent forensic agents running concurrently.
-4. **`nist_rag_correlator`** *(Fan-In + FAISS RAG)* — Checks ML-vs-LLM conflict, queries official **NIST SP 800-61 Rev. 3** FAISS index, assigns severity.
-5. **Conditional Router** → `log_benign_node` | `monitor_suspicious_node` | `critical_containment_node` | `fallback_review_node`.
-"""
-            )
-            st.subheader("Top Random Forest Feature Importances")
-            feat_names = model.named_steps["prep"].get_feature_names_out()
-            feat_imp = (
-                pd.Series(model.named_steps["clf"].feature_importances_, index=feat_names)
-                .sort_values(ascending=False)
-                .head(8)
-            )
-            st.bar_chart(feat_imp)
-    else:
+    # TAB 3: Dataset & EDA (Full Notebook Block 1 Outputs)
+    with tab3:
+        st.subheader("📊 Open-Source Kaggle Dataset Audit (`cybersecurity_intrusion_data.csv`)")
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Total Sessions", f"{df.shape[0]:,}")
+        k2.metric("Columns", df.shape[1])
+        benign_pct = (df["attack_detected"] == 0).mean() * 100
+        attack_pct = (df["attack_detected"] == 1).mean() * 100
+        k3.metric("Benign (0)", f"{benign_pct:.1f}%")
+        k4.metric("Attack (1)", f"{attack_pct:.1f}%")
+
         st.info(
-            "👈 Pick one of the **1-Click Demo Presets** (or tweak telemetry sliders) in the sidebar, enter your **Gemini API Key**, and click **Run SOC Triage Workflow**."
+            "**Key Data-Cleaning Catch:** `encryption_used` has **1,966 literal `'None'` strings** (unencrypted traffic). "
+            "Standard `pandas.read_csv()` turns `'None'` into `NaN`; loading with `keep_default_na=False` and mapping `'None'` → `'Unencrypted'` "
+            "preserves this security signal cleanly (0 missing values)."
         )
-        with st.expander("Preview Current Input Telemetry JSON", expanded=True):
-            st.json(payload)
+
+        st.subheader("EDA Visuals (2×2 Grid from Notebook Block 1)")
+        fig = build_eda_figure(df)
+        st.pyplot(fig)
+        plt.close(fig)
+
+        with st.expander("Preview First 10 Rows & Summary Statistics"):
+            st.dataframe(df.head(10), use_container_width=True)
+            st.dataframe(df.describe().round(3), use_container_width=True)
+
+    # TAB 4: ML Benchmarks (Full Notebook Block 2 Outputs)
+    with tab4:
+        st.subheader("🤖 Leakage-Free Classical ML Benchmark (80/20 Stratified Split)")
+        st.caption(
+            f"Train shape: `{ml_bundle['train_shape']}` | Test shape: `{ml_bundle['test_shape']}` | "
+            "`ColumnTransformer(StandardScaler + OneHotEncoder)` fit on `X_train` ONLY."
+        )
+
+        m_lr = ml_bundle["metrics"]["Logistic Regression"]
+        m_rf = ml_bundle["metrics"]["Random Forest"]
+
+        comp_df = pd.DataFrame(
+            [
+                {
+                    "Model": "Logistic Regression (Baseline)",
+                    "Test Accuracy": f"{m_lr['accuracy'] * 100:.2f}%",
+                    "Attack Precision": f"{m_lr['precision_attack']:.2f}",
+                    "Attack Recall": f"{m_lr['recall_attack']:.2f}",
+                    "Attack F1": f"{m_lr['f1_attack']:.2f}",
+                    "False Positives": m_lr["false_positives"],
+                    "False Negatives": m_lr["false_negatives"],
+                },
+                {
+                    "Model": "Random Forest (Selected)",
+                    "Test Accuracy": f"{m_rf['accuracy'] * 100:.2f}%",
+                    "Attack Precision": f"{m_rf['precision_attack']:.2f}",
+                    "Attack Recall": f"{m_rf['recall_attack']:.2f}",
+                    "Attack F1": f"{m_rf['f1_attack']:.2f}",
+                    "False Positives": m_rf["false_positives"],
+                    "False Negatives": m_rf["false_negatives"],
+                },
+            ]
+        )
+        st.dataframe(comp_df, use_container_width=True, hide_index=True)
+
+        st.success(
+            "**Why This Justifies Our Hybrid Agentic System:** Random Forest cuts false alarms from **218 → 9 (99% precision)**, "
+            "but at a hard `0.50` threshold still misses **216 subtle attacks (75% recall)**. Pairing ML probabilities with parallel LLM forensic "
+            "analysts + conflict routing catches borderline threats that pure ML alone misses."
+        )
+
+        c_lr, c_rf = st.columns(2)
+        with c_lr:
+            st.markdown("**Logistic Regression — Classification Report & Confusion Matrix**")
+            st.code(
+                f"Confusion Matrix:\n{m_lr['confusion_matrix']}\n\n{m_lr['report_text']}"
+            )
+        with c_rf:
+            st.markdown("**Random Forest — Classification Report & Confusion Matrix**")
+            st.code(
+                f"Confusion Matrix:\n{m_rf['confusion_matrix']}\n\n{m_rf['report_text']}"
+            )
+
+        st.subheader("Top 10 Most Important Features (Random Forest)")
+        top10 = ml_bundle["feature_importances"].head(10)
+        col_chart, col_tbl = st.columns([2, 1])
+        with col_chart:
+            st.bar_chart(top10)
+        with col_tbl:
+            st.dataframe(
+                top10.round(4).rename("Importance").to_frame(),
+                use_container_width=True,
+            )
+
+    # TAB 5: Hybrid StateGraph Architecture (Notebook Block 4)
+    with tab5:
+        st.subheader("🧭 Hybrid LangGraph StateGraph (`Sequential → Parallel → Merge/RAG → Conditional Router`)")
+        png_bytes, mermaid_code = get_static_graph_diagram()
+        if png_bytes:
+            col_img, col_desc = st.columns([1.2, 1.3])
+            with col_img:
+                st.image(png_bytes, caption="Compiled LangGraph StateGraph")
+            with col_desc:
+                st.markdown(
+                    """
+### Node Responsibilities
+1. **`validate_and_sanitize`** *(Sequential Gate)* — Checks required schema, normalizes `"None"` → `"Unencrypted"`, and blocks prompt injection.
+2. **`ml_intrusion_scorer`** *(Sequential ML Node)* — Runs trained leakage-free Random Forest pipeline.
+3. **`network_encryption_analyst` & `auth_behavior_analyst`** *(Parallel Fan-Out)* — Run concurrently on disjoint state keys for lower latency.
+4. **`nist_rag_correlator`** *(Fan-In + FAISS RAG)* — Detects ML-vs-LLM conflicts, retrieves official **NIST SP 800-61 Rev. 3** passages, assigns severity.
+5. **Conditional Router:**
+   - `Benign` → `log_benign_node`
+   - `Suspicious` → `monitor_suspicious_node`
+   - `Critical` → `critical_containment_node` *(SOC Lead Sign-Off)*
+   - `Conflict / Injection / Invalid` → `fallback_review_node` *(Tier-2 Quarantine)*
+"""
+                )
+        else:
+            st.code(mermaid_code, language="mermaid")
+
+        with st.expander("View Raw Mermaid Definition"):
+            st.code(mermaid_code, language="mermaid")
 
 
 if __name__ == "__main__":
